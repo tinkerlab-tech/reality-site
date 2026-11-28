@@ -515,6 +515,19 @@ printf 'PASS HTTPS 验证失败时显示具体请求错误和 Caddy 日志，正
     if output=$(check_local_firewall <<< 'n' 2>&1); then printf '错误：拒绝放行 firewalld 80 后仍继续\n'; exit 1; fi
     [[ "$output" == *'--add-port=80/tcp'* ]]
 
+    # When the active default zone already allows 80/443, a secondary internal zone must not prompt.
+    firewall-cmd() {
+        case "$*" in
+            --state) printf 'running\n' ;;
+            --get-default-zone) printf 'public\n' ;;
+            --get-active-zones) printf 'internal\n  interfaces: wg0\npublic\n  interfaces: eth0\n' ;;
+            '--zone=public --query-port=80/tcp'|'--zone=public --query-port=443/tcp') return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    check_local_firewall < /dev/null
+    [[ -z "$FIREWALL_OPEN_80" && -z "$FIREWALL_443_HINT" ]]
+
     # Read-only iptables warning (Oracle Cloud style REJECT vs open ACCEPT vs explicit 80 allow).
     has() { [[ "$1" == iptables ]]; }
     iptables() { printf '%s\n' '-P INPUT ACCEPT' '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT' '-A INPUT -j REJECT --reject-with icmp-host-prohibited'; }

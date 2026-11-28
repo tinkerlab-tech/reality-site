@@ -410,8 +410,8 @@ prompt_allow_firewall_80() {
 }
 
 check_local_firewall() {
-    local ufw_out='' state=0 zone='' default_zone='' active_zones='' fw_cmd=''
-    local -a candidate_zones=() ordered_zones=()
+    local ufw_out='' state=0 zone='' default_zone='' active_zones='' target_zone='' fw_cmd=''
+    local -a candidate_zones=()
     FIREWALL_OPEN_80=''
     FIREWALLD_ZONE=''
     FIREWALL_443_HINT=''
@@ -439,35 +439,40 @@ check_local_firewall() {
         while IFS= read -r zone; do
             [[ -n "$zone" ]] && candidate_zones+=("$zone")
         done <<< "$active_zones"
-        if (( ${#candidate_zones[@]} == 0 )) && [[ -n "$default_zone" ]]; then
-            candidate_zones=("$default_zone")
-        fi
-        # Inspect the default zone first when it is active, so secondary zones do not shadow it.
+        # Prefer the default zone when active so secondary/internal zones do not trigger false prompts.
         if [[ -n "$default_zone" ]]; then
             for zone in "${candidate_zones[@]}"; do
                 if [[ "$zone" == "$default_zone" ]]; then
-                    ordered_zones+=("$zone")
+                    target_zone="$default_zone"
                     break
                 fi
             done
         fi
-        for zone in "${candidate_zones[@]}"; do
-            if [[ "$zone" != "$default_zone" ]]; then
-                ordered_zones+=("$zone")
-            fi
-        done
-        if (( ${#ordered_zones[@]} > 0 )); then
-            for zone in "${ordered_zones[@]}"; do
-                if ! firewalld_zone_allows_port "$zone" 443 && [[ -z "$FIREWALL_443_HINT" ]]; then
-                    FIREWALL_443_HINT="firewall-cmd --zone=$zone --add-port=443/tcp && firewall-cmd --permanent --zone=$zone --add-port=443/tcp"
-                fi
-                if ! firewalld_zone_allows_port "$zone" 80 && [[ -z "$FIREWALL_OPEN_80" ]]; then
-                    FIREWALLD_ZONE="$zone"
-                    fw_cmd="firewall-cmd --zone=$zone --add-port=80/tcp && firewall-cmd --permanent --zone=$zone --add-port=80/tcp"
-                    prompt_allow_firewall_80 firewalld "$fw_cmd"
-                    FIREWALL_OPEN_80=firewalld
+        if [[ -z "$target_zone" ]]; then
+            for zone in "${candidate_zones[@]}"; do
+                if ! firewalld_zone_allows_port "$zone" 80; then
+                    target_zone="$zone"
+                    break
                 fi
             done
+        fi
+        if [[ -z "$target_zone" ]]; then
+            if (( ${#candidate_zones[@]} > 0 )); then
+                target_zone="${candidate_zones[0]}"
+            else
+                target_zone="$default_zone"
+            fi
+        fi
+        if [[ -n "$target_zone" ]]; then
+            if ! firewalld_zone_allows_port "$target_zone" 443; then
+                FIREWALL_443_HINT="firewall-cmd --zone=$target_zone --add-port=443/tcp && firewall-cmd --permanent --zone=$target_zone --add-port=443/tcp"
+            fi
+            if ! firewalld_zone_allows_port "$target_zone" 80; then
+                FIREWALLD_ZONE="$target_zone"
+                fw_cmd="firewall-cmd --zone=$target_zone --add-port=80/tcp && firewall-cmd --permanent --zone=$target_zone --add-port=80/tcp"
+                prompt_allow_firewall_80 firewalld "$fw_cmd"
+                FIREWALL_OPEN_80=firewalld
+            fi
         else
             if ! firewalld_zone_allows_port '' 443; then
                 FIREWALL_443_HINT='firewall-cmd --add-port=443/tcp && firewall-cmd --permanent --add-port=443/tcp'
