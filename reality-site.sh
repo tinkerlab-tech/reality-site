@@ -27,6 +27,10 @@ CADDY_INSTALL_MASKED=0
 CADDY_INSTALLED_NEW=0
 CADDY_CONFIG_APPLIED=0
 DOMAIN_CHANGE_PHASE=''
+FIREWALL_OPEN_80=''
+FIREWALLD_ZONE=''
+FIREWALL_443_HINT=''
+IPTABLES_80_WARN=0
 LOCK_FILE=/run/lock/reality-site.lock
 
 say() { printf '\n%s\n' "$*"; }
@@ -258,8 +262,247 @@ check_available() {
     done
 }
 
+resolve_domain_ips() {
+    local output
+    output=$(getent ahosts "$1") || return 1
+    awk 'NF && !seen[$1]++ { print $1 }' <<< "$output"
+}
+
+domain_has_unbacked_ipv6() {
+    local ips="$1" global_v6
+    [[ "$ips" == *:* ]] || return 1
+    has ip || return 1
+    global_v6=$(ip -6 addr show scope global 2>/dev/null || true)
+    [[ -z "$global_v6" ]]
+}
+
+# Returns: 0 = allowed, 1 = blocked by default policy / no rule, 2 = explicit deny/reject rule.
+ufw_port_state() {
+    local port="$1" status_output="$2"
+    awk -v port="$port" '
+        function matches_port(spec, p,    base, parts, count, idx, item, bounds) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", spec)
+            if (spec == "Anywhere") return 1
+            if (spec ~ /[[:space:]]+on[[:space:]]+/) return 0
+            if (spec ~ /\/udp$/) return 0
+            base = spec
+            sub(/\/tcp$/, "", base)
+            if (tolower(base) == "http" && p == 80) return 1
+            if (tolower(base) == "https" && p == 443) return 1
+            count = split(base, parts, ",")
+            for (idx = 1; idx <= count; idx++) {
+                item = parts[idx]
+                if (item ~ /^[0-9]+$/ && (item + 0) == p) return 1
+                if (item ~ /^[0-9]+:[0-9]+$/) {
+                    split(item, bounds, ":")
+                    if ((bounds[1] + 0) <= p && p <= (bounds[2] + 0)) return 1
+                }
+            }
+            return 0
+        }
+        BEGIN { default_allow = 0; in_rules = 0; verdict = -1 }
+        /^Default:/ {
+            if ($0 ~ /allow \(incoming\)/) default_allow = 1
+            next
+        }
+        /^--[[:space:]]+--/ { in_rules = 1; next }
+        !in_rules || /^[[:space:]]*$/ { next }
+        /\(v6\)/ { next }
+        {
+            if (match($0, /[[:space:]]+(ALLOW|LIMIT|DENY|REJECT)[[:space:]]+IN[[:space:]]+/)) {
+                to = substr($0, 1, RSTART - 1)
+                action = substr($0, RSTART, RLENGTH)
+                from = substr($0, RSTART + RLENGTH)
+                sub(/[[:space:]]+#.*$/, "", from)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", from)
+                if (from != "Anywhere" && from != "0.0.0.0/0") next
+                if (!matches_port(to, port + 0)) next
+                verdict = (action ~ /(ALLOW|LIMIT)/) ? 0 : 2
+                exit
+            }
+        }
+        END { exit (verdict != -1 ? verdict : (default_allow ? 0 : 1)) }
+    ' <<< "$status_output"
+}
+
+firewalld_zone_allows_port() {
+    local zone="$1" port="$2" service='' info='' ports='' item start_port end_port
+    local -a zone_args=() port_items=()
+    [[ -z "$zone" ]] || zone_args=(--zone="$zone")
+    if [[ "$port" == 80 ]]; then service=http; elif [[ "$port" == 443 ]]; then service=https; fi
+    if firewall-cmd "${zone_args[@]}" --query-port="$port/tcp" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ -n "$service" ]] && firewall-cmd "${zone_args[@]}" --query-service="$service" >/dev/null 2>&1; then
+        return 0
+    fi
+    ports=$(firewall-cmd "${zone_args[@]}" --list-ports 2>/dev/null || true)
+    read -r -a port_items <<< "$ports"
+    for item in "${port_items[@]}"; do
+        [[ "$item" == */tcp ]] || continue
+        item=${item%/tcp}
+        if [[ "$item" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            start_port=${BASH_REMATCH[1]}
+            end_port=${BASH_REMATCH[2]}
+            if (( 10#$start_port <= port && port <= 10#$end_port )); then
+                return 0
+            fi
+        fi
+    done
+    if [[ -n "$zone" ]]; then
+        info=$(firewall-cmd --info-zone="$zone" 2>/dev/null || true)
+    else
+        info=$(firewall-cmd --list-all 2>/dev/null || true)
+    fi
+    grep -Eq '^[[:space:]]*target:[[:space:]]*ACCEPT([[:space:]]|$)' <<< "$info"
+}
+
+iptables_probably_blocks_80() {
+    local rules
+    has iptables || return 1
+    rules=$(iptables -S INPUT 2>/dev/null || true)
+    [[ -n "$rules" ]] || return 1
+    awk '
+        function rule_allows_80(line,    s, parts, count, idx, item, bounds) {
+            if (line !~ /[[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$)/) return 0
+            if (line ~ /[[:space:]]-i[[:space:]]+lo([[:space:]]|$)/) return 0
+            if (line ~ /[[:space:]]-s[[:space:]]+/ && line !~ /[[:space:]]-s[[:space:]]+0\.0\.0\.0\/0([[:space:]]|$)/) return 0
+            if (line !~ /[[:space:]]-p[[:space:]]+tcp([[:space:]]|$)/) return 0
+            if (line ~ /[[:space:]]--dport[[:space:]]+80([[:space:]]|$)/) return 1
+            if (match(line, /[[:space:]]--dports[[:space:]]+[^[:space:]]+/)) {
+                s = substr(line, RSTART, RLENGTH)
+                sub(/^[[:space:]]*--dports[[:space:]]+/, "", s)
+                count = split(s, parts, ",")
+                for (idx = 1; idx <= count; idx++) {
+                    item = parts[idx]
+                    if (item == "80") return 1
+                    if (item ~ /^[0-9]+:[0-9]+$/) {
+                        split(item, bounds, ":")
+                        if ((bounds[1] + 0) <= 80 && 80 <= (bounds[2] + 0)) return 1
+                    }
+                }
+            }
+            return 0
+        }
+        BEGIN { default_blocks = 0; verdict = -1 }
+        /^-P INPUT (DROP|REJECT)$/ { default_blocks = 1; next }
+        /^-A INPUT / {
+            if ($0 ~ /^-A INPUT -j ACCEPT([[:space:]]|$)/) { verdict = 1; exit }
+            if (rule_allows_80($0)) { verdict = 1; exit }
+            if ($0 ~ /^-A INPUT -j (DROP|REJECT)([[:space:]]|$)/) { verdict = 0; exit }
+        }
+        END { exit (verdict != -1 ? verdict : (default_blocks ? 0 : 1)) }
+    ' <<< "$rules"
+}
+
+prompt_allow_firewall_80() {
+    local fw_name="$1" cmd="$2" answer
+    printf '\n检测到本机 %s 防火墙已开启，但未放行公网 TCP 80（HTTP-01 申请和续期证书必须使用）。\n' "$fw_name"
+    while true; do
+        read -r -p "是否由脚本在确认 DEPLOY 后自动放行 TCP 80（将执行：$cmd）？[Y/n]：" answer
+        case "${answer:-Y}" in
+            y|Y|yes|YES) return 0 ;;
+            n|N|no|NO)
+                die "已停止：未放行本机 $fw_name 的 TCP 80。请先手动执行 \"$cmd\" 放行后再重新运行本脚本。" ;;
+            *) printf '请输入 Y 或 n（直接回车默认自动放行 TCP 80）。\n' ;;
+        esac
+    done
+}
+
+check_local_firewall() {
+    local ufw_out='' state=0 zone='' default_zone='' active_zones='' fw_cmd=''
+    local -a candidate_zones=() ordered_zones=()
+    FIREWALL_OPEN_80=''
+    FIREWALLD_ZONE=''
+    FIREWALL_443_HINT=''
+    IPTABLES_80_WARN=0
+    if has ufw; then
+        ufw_out=$(ufw status verbose 2>/dev/null || true)
+        if grep -Eq '^Status:[[:space:]]*active$' <<< "$ufw_out"; then
+            if ! ufw_port_state 443 "$ufw_out"; then
+                FIREWALL_443_HINT='ufw allow 443/tcp'
+            fi
+            state=0
+            ufw_port_state 80 "$ufw_out" || state=$?
+            if (( state == 2 )); then
+                die '检测到本机 ufw 存在明确的 TCP 80 拒绝规则。请先运行 "ufw status numbered" 删除该拒绝规则并放行 TCP 80 后重试。'
+            elif (( state != 0 )); then
+                prompt_allow_firewall_80 ufw 'ufw allow 80/tcp'
+                FIREWALL_OPEN_80=ufw
+            fi
+            return 0
+        fi
+    fi
+    if has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+        default_zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)
+        active_zones=$(firewall-cmd --get-active-zones 2>/dev/null | awk '/^[^[:space:]]/ { print $1 }' || true)
+        while IFS= read -r zone; do
+            [[ -n "$zone" ]] && candidate_zones+=("$zone")
+        done <<< "$active_zones"
+        if (( ${#candidate_zones[@]} == 0 )) && [[ -n "$default_zone" ]]; then
+            candidate_zones=("$default_zone")
+        fi
+        # Inspect the default zone first when it is active, so secondary zones do not shadow it.
+        if [[ -n "$default_zone" ]]; then
+            for zone in "${candidate_zones[@]}"; do
+                if [[ "$zone" == "$default_zone" ]]; then
+                    ordered_zones+=("$zone")
+                    break
+                fi
+            done
+        fi
+        for zone in "${candidate_zones[@]}"; do
+            if [[ "$zone" != "$default_zone" ]]; then
+                ordered_zones+=("$zone")
+            fi
+        done
+        if (( ${#ordered_zones[@]} > 0 )); then
+            for zone in "${ordered_zones[@]}"; do
+                if ! firewalld_zone_allows_port "$zone" 443 && [[ -z "$FIREWALL_443_HINT" ]]; then
+                    FIREWALL_443_HINT="firewall-cmd --zone=$zone --add-port=443/tcp && firewall-cmd --permanent --zone=$zone --add-port=443/tcp"
+                fi
+                if ! firewalld_zone_allows_port "$zone" 80 && [[ -z "$FIREWALL_OPEN_80" ]]; then
+                    FIREWALLD_ZONE="$zone"
+                    fw_cmd="firewall-cmd --zone=$zone --add-port=80/tcp && firewall-cmd --permanent --zone=$zone --add-port=80/tcp"
+                    prompt_allow_firewall_80 firewalld "$fw_cmd"
+                    FIREWALL_OPEN_80=firewalld
+                fi
+            done
+        else
+            if ! firewalld_zone_allows_port '' 443; then
+                FIREWALL_443_HINT='firewall-cmd --add-port=443/tcp && firewall-cmd --permanent --add-port=443/tcp'
+            fi
+            if ! firewalld_zone_allows_port '' 80; then
+                fw_cmd='firewall-cmd --add-port=80/tcp && firewall-cmd --permanent --add-port=80/tcp'
+                prompt_allow_firewall_80 firewalld "$fw_cmd"
+                FIREWALL_OPEN_80=firewalld
+            fi
+        fi
+        return 0
+    fi
+    if iptables_probably_blocks_80; then
+        IPTABLES_80_WARN=1
+    fi
+}
+
+apply_local_firewall() {
+    local -a zone_args=()
+    case "$FIREWALL_OPEN_80" in
+        ufw)
+            say '按授权在本机 ufw 中放行 TCP 80……'
+            ufw allow 80/tcp || die '放行 ufw TCP 80 失败，请手动检查 ufw 状态后重试。'
+            ;;
+        firewalld)
+            [[ -z "$FIREWALLD_ZONE" ]] || zone_args=(--zone="$FIREWALLD_ZONE")
+            say '按授权在本机 firewalld 中放行 TCP 80……'
+            firewall-cmd "${zone_args[@]}" --add-port=80/tcp >/dev/null || die '放行 firewalld 运行时 TCP 80 失败，请手动检查 firewalld 后重试。'
+            firewall-cmd --permanent "${zone_args[@]}" --add-port=80/tcp >/dev/null || die '写入 firewalld 永久 TCP 80 规则失败，请手动检查 firewalld 后重试。'
+            ;;
+    esac
+}
+
 ask_settings() {
-    local answer old_domain="$DOMAIN" old_port="$LOCAL_PORT" old_email="$EMAIL"
+    local answer old_domain="$DOMAIN" old_port="$LOCAL_PORT" old_email="$EMAIL" resolved_ips='' resolved_summary=''
     read -r -p "网站域名（只填域名）${DOMAIN:+ [$DOMAIN]}：" answer
     DOMAIN=${answer:-$DOMAIN}; DOMAIN=${DOMAIN,,}
     valid_domain "$DOMAIN" || die '域名格式不正确；不要填写 https://、端口、路径或通配符。'
@@ -272,9 +515,15 @@ ask_settings() {
             die '重复运行沿用原端口和证书邮箱；更改这两项请人工迁移。'
     fi
     check_available
-    getent ahosts "$DOMAIN" >/dev/null || die '本机无法解析该域名。请确认 A/AAAA 记录后重试。'
+    resolved_ips=$(resolve_domain_ips "$DOMAIN") && [[ -n "$resolved_ips" ]] ||
+        die '本机无法解析该域名。请确认 A/AAAA 记录后重试。'
+    resolved_summary=$(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$resolved_ips")
+    check_local_firewall
     say '=== 即将执行的部署 ==='
-    printf '域名：%s\n本机网站：127.0.0.1:%s\n网页目录：%s\n' "$DOMAIN" "$LOCAL_PORT" "$WEBROOT"
+    printf '域名：%s（当前解析：%s）\n本机网站：127.0.0.1:%s\n网页目录：%s\n' "$DOMAIN" "$resolved_summary" "$LOCAL_PORT" "$WEBROOT"
+    if domain_has_unbacked_ipv6 "$resolved_ips"; then
+        printf '提示：域名解析包含 IPv6（AAAA）记录，但本机未检测到公网 IPv6 地址；若 AAAA 指向错误地址，会导致证书验证失败。\n'
+    fi
     if (( MANAGED )); then
         if [[ "$DOMAIN" != "$old_domain" ]]; then
             printf '更换域名：%s → %s。复用原网页和端口。换成功后本站只保留新域名，仍用旧 SNI 的客户端需切换。\n' "$old_domain" "$DOMAIN"
@@ -287,7 +536,17 @@ ask_settings() {
     printf '证书固定使用 HTTP-01，由 Caddy 自动申请和续期；验证时临时监听80，用完释放。\n'
     printf '网站不提供常驻HTTP网页或HTTP跳转。\n'
     printf '公网 TCP 443 预留给 Xray；REALITY 入站需在 3X-UI 中配置。\n'
-    printf '不会修改 SSH、防火墙、安全组、Xray、3X-UI 或系统网络参数。\n'
+    if [[ -n "$FIREWALL_OPEN_80" ]]; then
+        printf '将按你的确认在本机 %s 中放行 TCP 80（不修改 SSH、云端安全组、Xray、3X-UI 或系统网络参数）。\n' "$FIREWALL_OPEN_80"
+    else
+        printf '不会修改 SSH、防火墙、安全组、Xray、3X-UI 或系统网络参数。\n'
+    fi
+    if (( IPTABLES_80_WARN )); then
+        printf '提示：检测到本机 iptables INPUT 存在默认拦截/拒绝规则且未见明显的 TCP 80 放行规则（常见于 Oracle Cloud 等镜像）；脚本不会自动修改原始 iptables，若验证超时请检查本机 iptables 与云端安全组。\n'
+    fi
+    if [[ -n "$FIREWALL_443_HINT" ]]; then
+        printf '提示：本机防火墙尚未放行 TCP 443；稍后在 3X-UI 配置 443 入站前，请记得放行：%s\n' "$FIREWALL_443_HINT"
+    fi
     printf '请确认：用于访问网站的 A/AAAA 指向本机，已关闭 CDN 代理。\n'
     printf 'HTTP 验证要求公网 TCP 80 确实可达，续期时也需要保持可用。\n'
     if has getenforce && [[ $(getenforce) == Enforcing ]]; then
@@ -562,16 +821,80 @@ apply_site() {
     systemctl enable caddy
 }
 
+diagnose_caddy_logs() {
+    local logs="$1" error_text="${2:-}" reason='' line
+    while IFS= read -r line; do
+        case "$line" in
+            *'Timeout during connect'*|*'timeout during connect'*) reason=timeout ;;
+            *'Connection refused'*|*'connection refused'*) reason=refused ;;
+            *'urn:ietf:params:acme:error:unauthorized'*|*'Invalid response from'*) reason=unauthorized ;;
+            *'urn:ietf:params:acme:error:caa'*|*'CAA record'*) reason=caa ;;
+            *'urn:ietf:params:acme:error:rateLimited'*|*'too many certificates'*|*'too many failed authorizations'*) reason=ratelimit ;;
+            *'urn:ietf:params:acme:error:dns'*|*'DNS problem'*|*'NXDOMAIN'*|*'SERVFAIL'*) reason=dns ;;
+            *'bind: permission denied'*|*'bind: address already in use'*) reason=bind ;;
+        esac
+    done <<< "$logs"
+    case "$reason" in
+        timeout)
+            printf '\n诊断提示：Let'\''s Encrypt 访问公网 TCP 80 超时（连接被静默丢弃），通常不是脚本本身错误。\n'
+            if [[ -n "$FIREWALL_OPEN_80" ]]; then
+                printf '脚本已放行本机 %s 的 TCP 80，但公网仍无法连入，极可能是 VPS 商家后台「安全组 / 云端防火墙」未放行 80，或机房本身封禁了 80 端口。\n' "$FIREWALL_OPEN_80"
+            fi
+            printf '排查顺序：\n'
+            printf '  1. 前往 VPS 商家后台「安全组 / 防火墙」放行入站 TCP 80（以及后续 3X-UI 要用的 443）；\n'
+            printf '  2. 检查本机防火墙（ufw / firewalld / iptables / nftables）是否拦截了 TCP 80；\n'
+            printf '  3. 确认该 VPS / NAT 机房是否本身封禁了 80 端口（若机房封 80，则无法使用 HTTP-01）；\n'
+            printf '  4. 若域名同时配置了 AAAA（IPv6）记录，请确认本机 IPv6 的 80 可达，或删除无效 AAAA 记录。\n'
+            ;;
+        refused)
+            printf '\n诊断提示：Let'\''s Encrypt 访问公网 TCP 80 被拒绝连接（Connection refused）。\n'
+            printf '请检查域名的 A/AAAA 记录是否指向了其他服务器 IP，或防火墙/上游转发主动拒绝了 TCP 80。\n'
+            ;;
+        unauthorized)
+            printf '\n诊断提示：公网 80 端口返回了非本机 Caddy 的验证内容。\n'
+            printf '常见原因：1) 域名解析指向了错误 IP；2) 开启了 CDN 代理（如 Cloudflare 小黄云，请改为仅 DNS）；3) 上游或本机有其他服务占用了公网 80。\n'
+            ;;
+        caa)
+            printf '\n诊断提示：该域名的 CAA 记录禁止 Let'\''s Encrypt 签发证书。\n'
+            printf '请在域名 DNS 管理中删除冲突的 CAA 记录，或添加允许 letsencrypt.org 的 CAA 记录。\n'
+            ;;
+        ratelimit)
+            printf '\n诊断提示：触发了 Let'\''s Encrypt 速率限制。\n'
+            printf '若使用免费共享二级域名（如 ClouDNS 免费后缀），可能是同一主域申请过密被限流，建议更换后缀或使用自有域名；若因失败次数过多，请修复原因约 1 小时后重试。\n'
+            ;;
+        dns)
+            printf '\n诊断提示：Let'\''s Encrypt 从公网无法正确解析该域名。\n'
+            printf '请检查域名的 A/AAAA 记录是否已保存生效，稍等几分钟后重试。\n'
+            ;;
+        bind)
+            printf '\n诊断提示：Caddy 无法绑定监听端口（权限不足或端口被占用）。\n'
+            printf '请检查 TCP 80 与本机 HTTPS 端口占用（ss -lntp），以及 SELinux / 服务权限。\n'
+            ;;
+        *)
+            if [[ "$error_text" == *'tlsv1 alert internal error'* ]]; then
+                printf '\n诊断提示：tlsv1 alert internal error 表示 Caddy 尚未拿到该域名的有效证书，请重点查看下方 Caddy 日志中的 error 原因。\n'
+            fi
+            ;;
+    esac
+}
+
 show_https_failure() {
-    local status="$1" error_file="$2"
+    local status="$1" error_file="$2" error_text='' logs='' recent_logs=''
     if [[ -s "$error_file" ]]; then
-        printf '\n本机 HTTPS 请求失败：%s\n' "$(<"$error_file")" >&2
+        error_text=$(<"$error_file")
+        printf '\n本机 HTTPS 请求失败：%s\n' "$error_text" >&2
     elif [[ -n "$status" ]]; then
         printf '\n本机 HTTPS 返回 HTTP %s（预期 200）。\n' "$status" >&2
     fi
     if has journalctl; then
+        logs=$(journalctl -u caddy -n 20 --no-pager -o cat 2>/dev/null || true)
+    fi
+    diagnose_caddy_logs "$logs" "$error_text" >&2
+    if [[ -n "$logs" ]]; then
+        recent_logs=$(awk '{ lines[NR] = $0 } END { start = NR > 10 ? NR - 9 : 1; for (i = start; i <= NR; i++) print lines[i] }' <<< "$logs")
+        printf '\n最近 10 条 Caddy 日志\n%s\n' "$recent_logs" >&2
+    elif has journalctl; then
         printf '\n最近 10 条 Caddy 日志\n' >&2
-        journalctl -u caddy -n 10 --no-pager -o cat >&2 || true
     fi
 }
 
@@ -624,6 +947,9 @@ print_site_result() {
     printf '最终公网HTTPS地址：https://%s/\n' "$DOMAIN"
     printf '浏览器请明确输入 https://；本网站不提供普通HTTP访问或自动跳转。\n'
     printf '须先由Xray监听公网443并使用上面输出的SNI/Target，才能从浏览器验证此HTTPS地址。\n'
+    if [[ -n "$FIREWALL_443_HINT" ]]; then
+        printf '本机防火墙提醒：配置公网443入站前请先放行 TCP 443（%s），并放行云端安全组443。\n' "$FIREWALL_443_HINT"
+    fi
     printf '当前只证明本机网站就绪；公网443回落与真实代理连接尚需分别验证。\n'
 }
 
@@ -731,6 +1057,7 @@ deploy() {
             die '等待确认期间配置或部署记录发生变化，本次已停止，请重新运行后核对。'
     fi
     check_available
+    apply_local_firewall
     umask 077
     STAGE=$(mktemp -d /tmp/reality-site.XXXXXXXX)
     trap cleanup_deploy EXIT

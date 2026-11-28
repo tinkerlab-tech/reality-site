@@ -67,7 +67,7 @@ curl -fL https://raw.githubusercontent.com/tinkerlab-tech/reality-site/main/real
 
 网站只提供 HTTPS，不提供常驻 HTTP 网页或自动跳转。浏览器明确输入 `https://`；需要先配置好公网 443 的 Xray 入站。
 
-只使用 Caddy＋HTTP-01，无 DNS API、acme.sh 或额外续期定时任务。脚本保留 SSH、防火墙、3X-UI 和 Xray 原配置。
+只使用 Caddy＋HTTP-01，无 DNS API、acme.sh 或额外续期定时任务。脚本保留 SSH、云端安全组、3X-UI 和 Xray 原配置；仅在检测到本机 `ufw` 或 `firewalld` 已开启且拦截 TCP 80 时，才询问是否放行并在确认 `DEPLOY` 后执行（不自动修改原始 `iptables`）。
 
 ## 已安装 Caddy 或端口被占用
 
@@ -97,7 +97,7 @@ CentOS Linux 7/8、CentOS Stream 8、Debian 10、Alpine/OpenRC、Arch 和 openSU
 
 ## 排查
 
-HTTPS 验证失败时，脚本会显示本机请求的错误或 HTTP 状态码，以及最近 10 条 Caddy 日志。需要更多上下文时可以查看：
+HTTPS 验证失败时，脚本会根据 Caddy 日志自动输出中文诊断提示（如公网 TCP 80 超时/安全组拦截、连接被拒、CDN 代理未关、CAA 限制、免费域名触发速率限制等），并附上本机请求的错误或 HTTP 状态码，以及最近 10 条 Caddy 日志。需要更多上下文时可以查看：
 
 ```bash
 journalctl -u caddy -n 60 --no-pager

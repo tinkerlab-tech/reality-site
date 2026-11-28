@@ -454,6 +454,138 @@ printf 'PASS 换域名：中断后识别有效配置，失败恢复原站点，�
 )
 printf 'PASS HTTPS 验证失败时显示具体请求错误和 Caddy 日志，正常验证输出保持原样\n'
 
+# Exercise local firewall detection, confirmation, execution and ACME failure hints.
+# shellcheck disable=SC2317,SC2329
+(
+    ufw_blocked=$'Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n22/tcp                     ALLOW IN    Anywhere\n80/tcp                     ALLOW IN    1.2.3.4\n80/udp                     ALLOW IN    Anywhere\n'
+    ufw_allowed=$'Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n22/tcp                     ALLOW IN    Anywhere\n80/tcp                     ALLOW IN    Anywhere                   # HTTP\n443/tcp                    ALLOW IN    Anywhere\n'
+    ufw_range=$'Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n80:443/tcp                 ALLOW IN    Anywhere\n'
+    ufw_denied=$'Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n80/tcp                     DENY IN     Anywhere\n80/tcp                     ALLOW IN    Anywhere\n'
+    ufw_default_allow=$'Status: active\nDefault: allow (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n'
+    state=0; ufw_port_state 80 "$ufw_blocked" || state=$?; [[ "$state" == 1 ]]
+    state=0; ufw_port_state 443 "$ufw_blocked" || state=$?; [[ "$state" == 1 ]]
+    ufw_port_state 80 "$ufw_allowed"
+    ufw_port_state 443 "$ufw_allowed"
+    ufw_port_state 80 "$ufw_range"
+    ufw_port_state 443 "$ufw_range"
+    state=0; ufw_port_state 80 "$ufw_denied" || state=$?; [[ "$state" == 2 ]]
+    ufw_port_state 80 "$ufw_default_allow"
+
+    # Active ufw blocking 80: default Enter accepts; n stops with manual command; explicit DENY stops.
+    has() { [[ "$1" == ufw ]]; }
+    ufw() {
+        if [[ "$1" == status ]]; then printf '%s' "$ufw_blocked"; return 0; fi
+        printf 'ufw %s\n' "$*" >> "$WORK/fw-actions"
+    }
+    check_local_firewall <<< '' > /dev/null
+    [[ "$FIREWALL_OPEN_80" == ufw && "$FIREWALL_443_HINT" == 'ufw allow 443/tcp' ]]
+    [[ ! -e "$WORK/fw-actions" ]]
+    apply_local_firewall > /dev/null
+    [[ $(cat "$WORK/fw-actions") == 'ufw allow 80/tcp' ]]
+    if output=$(check_local_firewall <<< 'n' 2>&1); then printf '错误：拒绝放行 ufw 80 后仍继续\n'; exit 1; fi
+    [[ "$output" == *'ufw allow 80/tcp'* ]]
+    ufw() { printf '%s' "$ufw_denied"; }
+    if output=$(check_local_firewall <<< '' 2>&1); then printf '错误：忽略了 ufw 明确拒绝规则\n'; exit 1; fi
+    [[ "$output" == *'ufw status numbered'* ]]
+    ufw() { printf '%s' "$ufw_allowed"; }
+    check_local_firewall < /dev/null > /dev/null
+    [[ -z "$FIREWALL_OPEN_80" && -z "$FIREWALL_443_HINT" ]]
+
+    # Active firewalld blocking 80 in public zone while docker zone is ACCEPT.
+    rm -f -- "$WORK/fw-actions"
+    has() { [[ "$1" == firewall-cmd ]]; }
+    firewall-cmd() {
+        case "$*" in
+            --state) printf 'running\n' ;;
+            --get-default-zone) printf 'public\n' ;;
+            --get-active-zones) printf 'docker\n  interfaces: docker0\npublic\n  interfaces: eth0\n' ;;
+            *'--zone=docker --info-zone='*|'--info-zone=docker') printf 'docker (active)\n  target: ACCEPT\n' ;;
+            '--info-zone=public') printf 'public (active)\n  target: default\n' ;;
+            *'--query-port='*|*'--query-service='*) return 1 ;;
+            *'--list-ports'*) printf '\n' ;;
+            *'--add-port=80/tcp'*) printf 'firewall-cmd %s\n' "$*" >> "$WORK/fw-actions" ;;
+            *) return 1 ;;
+        esac
+    }
+    check_local_firewall <<< $'\n' > /dev/null
+    [[ "$FIREWALL_OPEN_80" == firewalld && "$FIREWALLD_ZONE" == public ]]
+    [[ "$FIREWALL_443_HINT" == *'--zone=public --add-port=443/tcp'* ]]
+    apply_local_firewall > /dev/null
+    [[ $(cat "$WORK/fw-actions") == $'firewall-cmd --zone=public --add-port=80/tcp\nfirewall-cmd --permanent --zone=public --add-port=80/tcp' ]]
+    if output=$(check_local_firewall <<< 'n' 2>&1); then printf '错误：拒绝放行 firewalld 80 后仍继续\n'; exit 1; fi
+    [[ "$output" == *'--add-port=80/tcp'* ]]
+
+    # Read-only iptables warning (Oracle Cloud style REJECT vs open ACCEPT vs explicit 80 allow).
+    has() { [[ "$1" == iptables ]]; }
+    iptables() { printf '%s\n' '-P INPUT ACCEPT' '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT' '-A INPUT -j REJECT --reject-with icmp-host-prohibited'; }
+    check_local_firewall < /dev/null
+    [[ "$IPTABLES_80_WARN" == 1 && -z "$FIREWALL_OPEN_80" ]]
+    iptables() { printf '%s\n' '-P INPUT DROP' '-A INPUT -p tcp -m multiport --dports 22,80,443 -j ACCEPT'; }
+    check_local_firewall < /dev/null
+    [[ "$IPTABLES_80_WARN" == 0 ]]
+    iptables() { printf '%s\n' '-P INPUT ACCEPT' '-A INPUT -i lo -j ACCEPT'; }
+    check_local_firewall < /dev/null
+    [[ "$IPTABLES_80_WARN" == 0 ]]
+
+    # Domain IP resolution display and unbacked AAAA detection.
+    getent() { printf '216.36.87.19    STREAM example.com\n216.36.87.19    DGRAM\n2001:db8::1     STREAM example.com\n'; }
+    ips=$(resolve_domain_ips example.com)
+    [[ "$ips" == $'216.36.87.19\n2001:db8::1' ]]
+    has() { [[ "$1" == ip ]]; }
+    ip() { printf ''; }
+    domain_has_unbacked_ipv6 "$ips"
+    ip() { printf '2: eth0 inet6 2001:db8::1/64 scope global\n'; }
+    if domain_has_unbacked_ipv6 "$ips"; then printf '错误：本机有公网 IPv6 时误报\n'; exit 1; fi
+
+    # Failure log diagnosis translates common ACME errors and uses the newest matching error.
+    FIREWALL_OPEN_80=ufw
+    output=$(diagnose_caddy_logs $'{"detail":"old CAA record error"}\n{"detail":"216.36.87.19: Fetching http://skssk.abrdns.com/.well-known/acme-challenge/tok: Timeout during connect (likely firewall problem)"}' 'curl: (35) tlsv1 alert internal error')
+    [[ "$output" == *'访问公网 TCP 80 超时'* && "$output" == *'安全组'* && "$output" == *'已放行本机 ufw'* ]]
+    FIREWALL_OPEN_80=''
+    output=$(diagnose_caddy_logs '{"detail":"Connection refused"}')
+    [[ "$output" == *'被拒绝连接'* ]]
+    output=$(diagnose_caddy_logs '{"type":"urn:ietf:params:acme:error:unauthorized","detail":"Invalid response from"}')
+    [[ "$output" == *'CDN 代理'* ]]
+    output=$(diagnose_caddy_logs '{"type":"urn:ietf:params:acme:error:rateLimited","detail":"too many certificates"}')
+    [[ "$output" == *'速率限制'* ]]
+    output=$(diagnose_caddy_logs '{"type":"urn:ietf:params:acme:error:caa","detail":"CAA record forbids"}')
+    [[ "$output" == *'CAA 记录'* ]]
+    output=$(diagnose_caddy_logs '{"type":"urn:ietf:params:acme:error:dns","detail":"DNS problem: NXDOMAIN"}')
+    [[ "$output" == *'无法正确解析'* ]]
+    output=$(diagnose_caddy_logs 'listen tcp :80: bind: permission denied')
+    [[ "$output" == *'无法绑定监听端口'* ]]
+    output=$(diagnose_caddy_logs '' 'curl: (35) error:0A000438:SSL routines::tlsv1 alert internal error')
+    [[ "$output" == *'尚未拿到该域名的有效证书'* ]]
+
+    # Canceling at DEPLOY must not apply local firewall changes even after Y on the firewall prompt.
+    rm -f -- "$WORK/fw-actions"
+    CONFIG="$WORK/fw-cancel-Caddyfile"
+    STATE="$WORK/fw-cancel-state"
+    WEBROOT="$WORK/fw-cancel-www"
+    LOCK_FILE="$WORK/fw-cancel-lock"
+    MANAGED=0
+    DOMAIN=''
+    LOCAL_PORT=8443
+    EMAIL=''
+    check_platform() { :; }
+    check_ownership() { MANAGED=0; }
+    port_lines() { :; }
+    getent() { printf '216.36.87.19 STREAM example.com\n'; }
+    has() { [[ "$1" == ufw ]]; }
+    ufw() {
+        if [[ "$1" == status ]]; then printf '%s' "$ufw_blocked"; return 0; fi
+        printf 'ufw %s\n' "$*" >> "$WORK/fw-actions"
+    }
+    install_caddy() { printf reached > "$WORK/fw-cancel-installed"; }
+    apply_site() { :; }
+    verify_site() { :; }
+    deploy <<< $'example.com\n\n\nY\nCANCEL\n' > /dev/null
+    [[ ! -e "$WORK/fw-actions" && ! -e "$WORK/fw-cancel-installed" ]]
+    deploy <<< $'example.com\n\n\nY\nDEPLOY\n' > /dev/null
+    [[ $(cat "$WORK/fw-actions") == 'ufw allow 80/tcp' && -e "$WORK/fw-cancel-installed" ]]
+)
+printf 'PASS 防火墙检查/授权放行、域名解析展示及 ACME 失败中文诊断\n'
+
 write_caddyfile example.com 8443 '' > "$WORK/production.Caddyfile"
 "$CADDY_BIN" fmt --overwrite "$WORK/production.Caddyfile"
 "$CADDY_BIN" adapt --config "$WORK/production.Caddyfile" --adapter caddyfile > "$WORK/config.json"
