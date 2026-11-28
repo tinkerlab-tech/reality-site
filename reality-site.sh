@@ -326,7 +326,7 @@ ufw_port_state() {
 }
 
 firewalld_zone_allows_port() {
-    local zone="$1" port="$2" service='' info='' ports='' item start_port end_port
+    local zone="$1" port="$2" service='' info='' listed_ports='' item start_port end_port
     local -a zone_args=() port_items=()
     [[ -z "$zone" ]] || zone_args=(--zone="$zone")
     if [[ "$port" == 80 ]]; then service=http; elif [[ "$port" == 443 ]]; then service=https; fi
@@ -336,8 +336,8 @@ firewalld_zone_allows_port() {
     if [[ -n "$service" ]] && firewall-cmd "${zone_args[@]}" --query-service="$service" >/dev/null 2>&1; then
         return 0
     fi
-    ports=$(firewall-cmd "${zone_args[@]}" --list-ports 2>/dev/null || true)
-    read -r -a port_items <<< "$ports"
+    listed_ports=$(firewall-cmd "${zone_args[@]}" --list-ports 2>/dev/null || true)
+    read -r -a port_items <<< "$listed_ports"
     for item in "${port_items[@]}"; do
         [[ "$item" == */tcp ]] || continue
         item=${item%/tcp}
@@ -515,8 +515,9 @@ ask_settings() {
             die '重复运行沿用原端口和证书邮箱；更改这两项请人工迁移。'
     fi
     check_available
-    resolved_ips=$(resolve_domain_ips "$DOMAIN") && [[ -n "$resolved_ips" ]] ||
+    if ! resolved_ips=$(resolve_domain_ips "$DOMAIN") || [[ -z "$resolved_ips" ]]; then
         die '本机无法解析该域名。请确认 A/AAAA 记录后重试。'
+    fi
     resolved_summary=$(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$resolved_ips")
     check_local_firewall
     say '=== 即将执行的部署 ==='
